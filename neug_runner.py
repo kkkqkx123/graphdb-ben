@@ -1,27 +1,29 @@
-"""Neug/Ladybug parity COUNT runner for LSQB projected-fk (design: docs/tests/benches/devs_lbug_neug_parity_design.md).
+"""Neug/Ladybug parity runner for LSQB projected-fk.
 
-Parses the same `qN.benchmark` files as linkrs-parity-bench (single source of
-truth for query semantics), loads the projected-fk CSVs, then runs each query
-with warmup 1 + run 3 (drop-max average, LSQB runner convention).
+Parses the same `.benchmark` files as linkrs-parity-bench so all engines share
+one query definition. Every run records the CPU affinity, NUMA policy, thread
+model and buffer configuration alongside the timings.
 
 Timing:
   * neug    -- no internal timer; wall-clock via perf_counter around full
                result materialization. AP queries are single-threaded
-               (max_thread_num only caps TP slots) -- report accordingly.
+               (`max_thread_num` only caps TP slots).
   * ladybug -- QueryResult.get_execution_time() (internal), same as the LSQB
                runner.
 
 Usage:
-  python neug_runner.py --engine neug \
+  numactl --cpunodebind=1 --membind=1 taskset -c 8-15,24-31 \
+    .venv-bench/bin/python neug_runner.py --engine ladybug \
       --data /data/kkkqkx/graphdb-ben/data/social-network-sf0.1-projected-fk \
-      --queries /data/kkkqkx/linkrs/repo/benches/parity/queries/lsqb \
-      --out results/2026-11-12-neug-lsqb-sf0.1.json
+      --queries /data/kkkqkx/linkrs/repo/benches/parity/queries/lsqb/operators \
+      --out results/resource-aligned/lbug-ops.json --threads 16 \
+      --ladybug-buffer-mb 64
 """
 import argparse
 import glob
+import importlib.metadata
 import json
 import os
-import statistics
 import sys
 import time
 
@@ -40,14 +42,12 @@ RELS = [
     ("CONTAINEROF", "Forum", "Post", "Forum_containerOf_Post.csv"),
 ]
 
-# Reserved word in Linkrs only; Ladybug/Neug accept `Comment` directly.
-
 
 def parse_benchmark(path):
     blocks = {}
     key = None
-    with open(path) as f:
-        for line in f:
+    with open(path) as handle:
+        for line in handle:
             line = line.rstrip("\n")
             if line.startswith("----"):
                 key = line[4:].strip()
@@ -63,11 +63,25 @@ def parse_benchmark(path):
 
 def load_queries(queries_dir):
     out = []
-    for path in sorted(glob.glob(os.path.join(queries_dir, "q*.benchmark"))):
-        q = parse_benchmark(path)
-        q["file"] = os.path.basename(path)
-        out.append(q)
+    for path in sorted(glob.glob(os.path.join(queries_dir, "*.benchmark"))):
+        query = parse_benchmark(path)
+        query["file"] = os.path.basename(path)
+        out.append(query)
     return out
+
+
+def cpu_affinity():
+    try:
+        return ",".join(str(cpu) for cpu in sorted(os.sched_getaffinity(0)))
+    except AttributeError:
+        return "unknown"
+
+
+def package_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def ddl_ladybug(data):
@@ -75,7 +89,10 @@ def ddl_ladybug(data):
     stmts += [
         f"CREATE REL TABLE {name} (FROM {src} TO {dst})" for name, src, dst, _ in RELS
     ]
-    stmts += [f"COPY {n} FROM '{os.path.join(data, n + '.csv')}' (HEADER=true, DELIM='|')" for n in NODES]
+    stmts += [
+        f"COPY {n} FROM '{os.path.join(data, n + '.csv')}' (HEADER=true, DELIM='|')"
+        for n in NODES
+    ]
     stmts += [
         f"COPY {name} FROM '{os.path.join(data, csv)}' (HEADER=true, DELIM='|')"
         for name, _, _, csv in RELS
@@ -84,8 +101,6 @@ def ddl_ladybug(data):
 
 
 def ddl_neug(data):
-    # Neug dialect (validated by packages/smoke_bench.py): DELIMITER/HEADER
-    # kwargs, uppercase identifiers accepted as-is.
     stmts = [f"CREATE NODE TABLE {n} (id INT64, PRIMARY KEY(id))" for n in NODES]
     stmts += [
         f"CREATE REL TABLE {name} (FROM {src} TO {dst})" for name, src, dst, _ in RELS
@@ -108,103 +123,143 @@ def materialize_ladybug(res):
     return rows
 
 
-def run_engine(engine, data, queries, db_path, num_threads):
-    result = {"engine": engine, "database": db_path, "queries": {}}
+def run_engine(args, queries):
+    engine = args.engine
+    result = {
+        "engine": engine,
+        "engine_version": package_version("ladybug" if engine == "ladybug" else "neug"),
+        "database": args.db,
+        "cpu_binding": args.cpu_binding,
+        "numa_policy": args.numa_policy,
+        "cpu_affinity": cpu_affinity(),
+        "threads": args.threads,
+        "warmup": args.warmup,
+        "runs": args.run,
+        "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "queries": {},
+    }
     if engine == "neug":
         import neug
 
-        db = neug.Database(db_path, max_thread_num=num_threads)
+        db = neug.Database(
+            args.db,
+            max_thread_num=args.threads,
+            buffer_strategy=args.neug_buffer_strategy,
+        )
         conn = db.connect()
-        stmts = ddl_neug(data)
+        stmts = ddl_neug(args.data)
+        result["engine_thread_model"] = "AP single-thread (max_thread_num caps TP only)"
+        result["buffer_strategy"] = args.neug_buffer_strategy
+        result["buffer_pool_bytes"] = None
 
-        def execute(q):
-            t0 = time.perf_counter()
-            res = conn.execute(q)
-            rows = [r for r in res]  # full materialization
-            return rows, (time.perf_counter() - t0) * 1000.0
+        def execute(query):
+            start = time.perf_counter()
+            res = conn.execute(query)
+            rows = [row for row in res]
+            return rows, (time.perf_counter() - start) * 1000.0
     elif engine == "ladybug":
         import ladybug as lb
 
-        db = lb.Database(db_path)
-        conn = lb.Connection(db, num_threads=num_threads)
-        stmts = ddl_ladybug(data)
+        buffer_bytes = args.ladybug_buffer_mb * 1024 * 1024
+        db = lb.Database(args.db, buffer_pool_size=buffer_bytes)
+        conn = lb.Connection(db, num_threads=args.threads)
+        stmts = ddl_ladybug(args.data)
+        result["engine_thread_model"] = f"{args.threads} connection threads"
+        result["buffer_strategy"] = "explicit buffer_pool_size"
+        result["buffer_pool_bytes"] = buffer_bytes
 
-        def execute(q):
-            res = conn.execute(q)
+        def execute(query):
+            res = conn.execute(query)
             rows = materialize_ladybug(res)
-            return rows, float(res.get_execution_time())  # ms
+            return rows, float(res.get_execution_time())
     else:
         raise ValueError(f"unknown engine {engine}")
 
+    result["timing_basis"] = (
+        "wall-clock full materialization"
+        if engine == "neug"
+        else "get_execution_time (internal)"
+    )
+
     load_ms = []
     for stmt in stmts:
-        t0 = time.perf_counter()
+        start = time.perf_counter()
         conn.execute(stmt)
-        load_ms.append((time.perf_counter() - t0) * 1000.0)
+        load_ms.append((time.perf_counter() - start) * 1000.0)
     result["load_statements_ms"] = load_ms
     result["load_total_ms"] = sum(load_ms)
 
-    for q in queries:
-        entry = {"file": q["file"], "name": q["name"], "query": q["query"]}
-        # `Comment_` is a Linkrs-only reserved-word rewrite; Ladybug/Neug
+    for query in queries:
+        entry = {
+            "file": query["file"],
+            "name": query["name"],
+            "query": query["query"],
+        }
+        # `Comment_` is a Linkrs-only reserved-word rewrite; both competitors
         # accept `Comment` directly.
-        query = q["query"].replace("Comment_", "Comment")
+        text = query["query"].replace("Comment_", "Comment")
         try:
-            rows, _ = execute(query)  # warmup (1 run)
+            for _ in range(args.warmup):
+                execute(text)
             runs = []
-            for _ in range(3):
-                rows, ms = execute(query)
+            for _ in range(args.run):
+                rows, ms = execute(text)
                 runs.append(ms)
-            worst = max(runs)
-            runs.remove(worst)  # drop max, average the rest
+            kept = list(runs)
+            if len(kept) > 1:
+                kept.remove(max(kept))
             entry["status"] = "ok"
-            entry["runs_ms"] = runs + [worst]
-            entry["avg_ms"] = sum(runs) / len(runs)
+            entry["runs_ms"] = runs
+            entry["avg_ms"] = sum(kept) / len(kept)
             entry["value"] = rows[0][0] if rows else None
-            entry["expected"] = q["expected"]
-            entry["match"] = str(entry["value"]) == q["expected"]
-        except Exception as e:  # noqa: BLE001 - record and continue
+            entry["expected"] = query["expected"]
+            entry["match"] = str(entry["value"]) == query["expected"]
+        except Exception as exc:  # noqa: BLE001 - record and continue
             entry["status"] = "error"
-            entry["error"] = repr(e)
-        result["queries"][q["file"]] = entry
-        print(
-            f"[{engine}] {q['file']}: {entry.get('value')} "
-            f"match={entry.get('match')} avg={entry.get('avg_ms', 'NA'):.3f}ms"
+            entry["error"] = repr(exc)
+        result["queries"][query["file"]] = entry
+        status = (
+            f"{entry.get('value')} match={entry.get('match')} "
+            f"avg={entry.get('avg_ms', float('nan')):.3f}ms"
             if entry["status"] == "ok"
-            else f"[{engine}] {q['file']}: ERROR {entry.get('error')}",
-            flush=True,
+            else f"ERROR {entry.get('error')}"
         )
+        print(f"[{engine}] {query['file']}: {status}", flush=True)
+
     conn.close()
     return result
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", choices=["neug", "ladybug"], required=True)
-    ap.add_argument("--data", default=DATA_DEFAULT)
-    ap.add_argument("--queries", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--db", default=None, help="database file/dir path")
-    args = ap.parse_args()
-
-    db_path = args.db or os.path.join(
-        "/tmp", f"parity-{args.engine}-{int(time.time())}"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", choices=["neug", "ladybug"], required=True)
+    parser.add_argument("--data", default=DATA_DEFAULT)
+    parser.add_argument("--queries", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--threads", type=int, default=16)
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--run", type=int, default=3)
+    parser.add_argument("--ladybug-buffer-mb", type=int, default=64)
+    parser.add_argument("--neug-buffer-strategy", default="M_FULL")
+    parser.add_argument(
+        "--cpu-binding",
+        default=os.environ.get("BENCH_CPU_BINDING", "unknown"),
     )
+    parser.add_argument(
+        "--numa-policy",
+        default=os.environ.get("BENCH_NUMA_POLICY", "unknown"),
+    )
+    parser.add_argument("--db", required=True)
+    args = parser.parse_args()
+
     queries = load_queries(args.queries)
     if not queries:
-        sys.exit(f"no q*.benchmark files under {args.queries}")
+        sys.exit(f"no *.benchmark files under {args.queries}")
 
-    result = run_engine(args.engine, args.data, queries, db_path, args.threads)
-    result["threads"] = args.threads
-    result["date"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    result["timing_basis"] = (
-        "wall-clock full materialization" if args.engine == "neug" else "get_execution_time (internal)"
-    )
-
+    result = run_engine(args, queries)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    with open(args.out, "w") as f:
-        json.dump(result, f, indent=2)
+    with open(args.out, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=2)
     print(f"results -> {args.out}", flush=True)
 
 
