@@ -63,9 +63,10 @@ def parse_benchmark(path):
 
 def load_queries(queries_dir):
     out = []
-    for path in sorted(glob.glob(os.path.join(queries_dir, "*.benchmark"))):
+    pattern = os.path.join(queries_dir, "**", "*.benchmark")
+    for path in sorted(glob.glob(pattern, recursive=True)):
         query = parse_benchmark(path)
-        query["file"] = os.path.basename(path)
+        query["file"] = os.path.relpath(path, queries_dir)
         out.append(query)
     return out
 
